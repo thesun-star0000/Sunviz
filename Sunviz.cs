@@ -124,6 +124,8 @@ namespace FlpToVideo
     internal static class Ui
     {
         public const string App = "Sunviz";
+        /// <summary>0 English, 1 Russian, 2 Spanish.</summary>
+        public static int LangIndex;
 
         public static string PickFlp(IWin32Window owner, string last)
         {
@@ -214,7 +216,7 @@ namespace FlpToVideo
         public int Root = 60;             // FL key that plays the clip as-is (60 = C5)
         public int LongMode;              // 0 extend, 1 freeze, 2 stretch
         public bool Velocity = true;      // velocity -> opacity
-        public bool ChordMultitrack;       // simultaneous notes -> separate tracks (like Otomad Helper "复音多轨")
+        public bool ChordMultitrack;       // simultaneous notes -> separate video tracks
         public double Scale = 1;          // tempo override (time multiplier)
         public readonly List<EffectSpec> Effects = new List<EffectSpec>();
         public SourceClip Default;        // the clip selected on the timeline (may be null)
@@ -1134,7 +1136,7 @@ namespace FlpToVideo
             for (int i = 0; i < 4 && pos < end; i++)
             {
                 byte b = d[pos++];
-                v = (v << 7) | (b & 0x7F);
+                v = (v << 7) | ((long)b & 0x7F);
                 if ((b & 0x80) == 0) break;
             }
             return v;
@@ -1729,8 +1731,8 @@ namespace FlpToVideo
             }
 
             // When chord multitrack is on, each simultaneous / overlapping note keeps its full length
-            // and is later routed to its own track (Otomad Helper 复音多轨). Cutting at the next hit
-            // would zero-out same-start chord members and truncate true polyphony.
+            // and is later routed to its own track. Cutting at the next hit would zero-out
+            // same-start chord members and truncate true polyphony.
             bool multi = job.ChordMultitrack;
 
             List<Placement> result = new List<Placement>(hits.Count);
@@ -1770,7 +1772,7 @@ namespace FlpToVideo
                 pl.StartMs = song.Tempo.TickToMs(start) * scale;
                 double endMs = sampleMs > 0 ? pl.StartMs + sampleMs : song.Tempo.TickToMs(end) * scale;
                 // Single-track mode: still end where the next (later) note starts so clips don't stack.
-                // Chord multitrack: keep full length — overlaps go to other tracks (like O.H TrackHelper).
+                // Chord multitrack: keep full length — overlaps go to other tracks.
                 if (!multi && hasLater) endMs = Math.Min(endMs, song.Tempo.TickToMs(nextStart) * scale);
                 pl.LenMs = Math.Max(1, endMs - pl.StartMs);
                 pl.Opacity = h.Vel / (double)Math.Max(1, part.MaxVel);
@@ -1807,9 +1809,8 @@ namespace FlpToVideo
         }
 
         /// <summary>
-        /// Otomad Helper TrackHelper-style allocation: for each note (in start order), pick the first
-        /// lane whose last event has already ended; otherwise open a new lane. Same rule as
-        /// FindASuitableTrack when videoSingleTrack is false (复音多轨).
+        /// Greedy voice allocation: for each note (in start order), pick the first lane whose
+        /// last event has already ended; otherwise open a new lane (chord multitrack).
         /// </summary>
         static void AssignChordLanes(List<Placement> list)
         {
@@ -1830,7 +1831,7 @@ namespace FlpToVideo
                 int lane = -1;
                 for (int L = 0; L < ends.Count; L++)
                 {
-                    // O.H: info.Length > Round(start) → skip; free when last end <= start
+                    // free when last end <= start
                     if (ends[L] <= start + 0.01) { lane = L; break; }
                 }
                 if (lane < 0)
@@ -1960,7 +1961,7 @@ namespace FlpToVideo
                     e.Keys.Add(new PoseKey(1, Pose.Identity));
                     break;
                 case Fx.SemiPanCrop:
-                    // Otomad Helper video params:
+                    // Semi-Manual Pan/Crop params:
                     // A=fadeIn%, B=fadeOut%, C=glow%, D=glowBright
                     // Keys[0]: Zoom=startSize, X=HTrans, Y=VTrans, Angle=startRot
                     // Keys[1]: Zoom=endSize, X=endH, Y=endV, Angle=endRot
@@ -2062,7 +2063,7 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: return "draw keyframes, like VEGAS Pan/Crop";
-                case Fx.SemiPanCrop: return "start/end size, rotation, X/Y shift (like Otomad Helper)";
+                case Fx.SemiPanCrop: return "fade, glow, size, rotation, X/Y shift over each note";
                 case Fx.Zoom: return "scale in or out over each note";
                 case Fx.Rotate: return "turn over each note";
                 case Fx.Move: return "slide over each note";
@@ -2086,11 +2087,11 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: return "Keyframed camera box over each note, set by dragging like VEGAS Pan/Crop. Stacks with Zoom / Rotate / Move.";
-                case Fx.SemiPanCrop: return "Parametric Pan/Crop: start and end size, rotation, horizontal and vertical shift — same idea as Otomad Helper video motion params.";
+                case Fx.SemiPanCrop: return "Parametric motion over each note: fade in/out, glow, start and end size, rotation, and horizontal / vertical shift, with easing curves.";
                 case Fx.Zoom: return "Scales each clip from one size to another over its note (100% = normal).";
                 case Fx.Rotate: return "Rotates each clip over its note. Positive = clockwise.";
                 case Fx.Move: return "Slides each clip, in % of the frame. X: + is right. Y: + is up.";
-                case Fx.Flip: return "Horizontal / Vertical / Both mirror on a note pattern. Clockwise / Counterclockwise cycle through 4 flips, one step per note (like Otomad Helper).";
+                case Fx.Flip: return "Horizontal / Vertical / Both mirror on a note pattern. Clockwise / Counterclockwise cycle through 4 flips, one step per note.";
                 case Fx.Fade: return "Fades each clip in/out, as % of its length.";
                 case Fx.Flash: return "Brightness flash at the start of each note that decays away.";
                 case Fx.Hue: return "Rotates the hue over each note (VEGAS HSL Adjust).";
@@ -2385,7 +2386,7 @@ namespace FlpToVideo
             {
                 if (job.ChordMultitrack)
                 {
-                    // One video track per polyphony lane (O.H: new tracks added above previous).
+                    // One video track per polyphony lane (higher lanes above lower ones).
                     // Lane 0 = first voice, lane N = top of stack → insert high lanes first so they end up above.
                     for (int pi = 0; pi < job.Parts.Count; pi++)
                     {
@@ -2638,10 +2639,10 @@ namespace FlpToVideo
         {
             EffectSpec zoom = job.Get(Fx.Zoom), rot = job.Get(Fx.Rotate), move = job.Get(Fx.Move), flip = job.Get(Fx.Flip), pan = job.Get(Fx.PanCrop);
             EffectSpec semi = job.Get(Fx.SemiPanCrop);
-            // Semi-Manual uses Otomad Helper's VideoMotion path (ScaleBy/MoveBy/RotateBy + fades).
+            // Semi-Manual applies parametric ScaleBy/MoveBy/RotateBy + fades on the clip.
             // Applied first on the default keyframe(s); Zoom/Rotate/Move/Pan still stack on top if present.
             if (semi != null)
-                ApplyOtomadSemi(ev, len, semi);
+                ApplySemiPanCrop(ev, len, semi);
             bool flipH, flipV;
             FlipState(flip, pl.Index, out flipH, out flipV);
             List<double> slides = pl.SlideMs;
@@ -2745,7 +2746,7 @@ namespace FlpToVideo
 
         /// <summary>
         /// Horizontal / Vertical / Both follow the note pattern. Clockwise and Counterclockwise step through
-        /// four states, one per note, exactly like Otomad Helper's CW / CCW flip:
+        /// four states, one per note, for CW / CCW flip:
         ///   Clockwise:        normal, vertical, both, horizontal, ...
         ///   Counterclockwise: normal, horizontal, both, vertical, ...
         /// </summary>
@@ -2771,10 +2772,10 @@ namespace FlpToVideo
         /// Directions are measured along the box's own axes so they stay right when flipped.
         /// </summary>
         /// <summary>
-        /// Otomad Helper video motion (exact order from Otomad Helper.cs):
-        /// create key1 first (so it starts from identity), then ScaleBy/MoveBy/RotateBy on each key.
+        /// Semi-Manual Pan/Crop: create the end keyframe first (identity bounds), then
+        /// ScaleBy / MoveBy / RotateBy on start and end keys.
         /// </summary>
-        static void ApplyOtomadSemi(VideoEvent ev, double len, EffectSpec semi)
+        static void ApplySemiPanCrop(VideoEvent ev, double len, EffectSpec semi)
         {
             if (ev == null || semi == null) return;
             Pose start = (semi.Keys != null && semi.Keys.Count > 0) ? semi.Keys[0].P : new Pose(100, 0, 0, 0);
@@ -2793,7 +2794,7 @@ namespace FlpToVideo
             VideoMotionKeyframe key0 = kfs[0];
 
             // Create the end key BEFORE transforming key0, so it inherits the unscaled media bounds
-            // (same order as Otomad Helper — otherwise ScaleBy compounds on a copy of key0).
+            // Create end key before transforming start, otherwise ScaleBy compounds on a copy of key0.
             VideoMotionKeyframe key1 = null;
             if (twoKeys)
             {
@@ -2811,7 +2812,7 @@ namespace FlpToVideo
             if (key1 != null)
                 ApplyOhMotionKey(key1, endSize, endH, endV, endRot, width, height);
 
-            // Fade in / out as % of clip length (Otomad Helper SetFadeBy PERCENT)
+            // Fade in / out as % of clip length
             try
             {
                 double fadeIn = Math.Max(0, Math.Min(100, semi.A));
@@ -2966,7 +2967,7 @@ namespace FlpToVideo
                 Animate(Param(gb, "VerticalRange"), blur.A / 100, blur.B / 100, len, blur.Curve);
             }
 
-            // Otomad Helper Glow: brightness (and contrast if bright>0) animated over glow% of clip
+            // Glow: brightness (and contrast if bright>0) animated over glow% of the clip
             EffectSpec semi = job.Get(Fx.SemiPanCrop);
             if (semi != null && Math.Abs(semi.C) > 1e-9 && p.BrightContrast != null)
             {
@@ -3272,6 +3273,7 @@ namespace FlpToVideo
             };
             int lang = languageDd == null ? 0 : languageDd.Value;
             if (lang < 0 || lang > 2) lang = 0;
+            Ui.LangIndex = lang;
             ApplyLanguageTo(this, words, lang);
             if (themeDd != null && themeDd.Items.Count == 4)
             {
@@ -3411,6 +3413,13 @@ namespace FlpToVideo
             // Relayout so buttons/segments grow to fit translated text
             try { UpdateTrackMotionButton(); } catch { }
             try { DoLayout(); } catch { }
+            try { SyncHints(); } catch { }
+            try
+            {
+                foreach (EffectRow row in rows)
+                    row.RefreshLanguage();
+            }
+            catch { }
         }
 
         static void ApplyLanguageTo(Control parent, Dictionary<string, string[]> words, int lang)
@@ -3476,6 +3485,7 @@ namespace FlpToVideo
 
             languageDd = new Dropdown(new string[] { "English", "Русский", "Español" });
             languageDd.Value = settings.Language == "Русский" ? 1 : settings.Language == "Español" ? 2 : 0;
+            Ui.LangIndex = languageDd.Value;
             languageDd.Changed += delegate
             {
                 settings.Language = languageDd.Items[Math.Max(0, languageDd.Value)];
@@ -3549,7 +3559,7 @@ namespace FlpToVideo
             chordToggle.Checked = settings.ChordMultitrack;
             chordToggle.Changed += delegate { SyncHints(); UpdateSummary(); };
             place.Controls.Add(chordToggle);
-            tips.SetToolTip(chordToggle, "On: simultaneous notes (chords) are placed on separate video tracks, one voice per track (like Otomad Helper 复音多轨). Off: a chord collapses to one clip.");
+            tips.SetToolTip(chordToggle, "On: each note in a chord gets its own video track. Off: a chord becomes one clip.");
             opKey = Lbl(place, "Velocity sync", Theme.Dim);
             opToggle = new Toggle();
             opToggle.Checked = settings.Velocity;
@@ -4013,6 +4023,12 @@ namespace FlpToVideo
                     : lang == 2
                     ? "Todos los clips al 100% de opacidad, sin cambios por el patrón."
                     : "Every clip at full opacity.");
+            if (chordToggle != null)
+                tips.SetToolTip(chordToggle, lang == 1
+                    ? "Вкл: каждая нота аккорда (и пересекающиеся ноты) уходит на свой видео-трек — полифония без наложения клипов. Выкл: аккорд схлопывается в один клип (самая громкая нота, наибольшая длина)."
+                    : lang == 2
+                    ? "Activado: cada nota de un acorde (y notas solapadas) va a su propia pista de vídeo — polifonía sin superponer clips. Desactivado: el acorde se fusiona en un solo clip (la nota más fuerte, la duración más larga)."
+                    : "On: each note in a chord (and any overlapping notes) goes to its own video track — polyphony without stacking clips. Off: a chord collapses to one clip (loudest note, longest length).");
             if (pitchSeg.Value == Planner.PitchShift)
                 tips.SetToolTip(pitchSeg, lang == 1
                     ? "Сдвиг: аудио транспонируется (±24 полутона); скорость и длина клипа не меняются."
@@ -4304,7 +4320,7 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: return lang == 1 ? "ключевые кадры, как Pan/Crop" : "fotogramas clave, como Pan/Crop";
-                case Fx.SemiPanCrop: return lang == 1 ? "старт/конец размер, поворот, сдвиг X/Y" : "inicio/fin tamaño, rotación, desplazamiento X/Y";
+                case Fx.SemiPanCrop: return lang == 1 ? "затухание, свечение, размер, поворот, сдвиг" : "fundido, brillo, tamaño, rotación, desplazamiento";
                 case Fx.Zoom: return lang == 1 ? "масштаб на каждую ноту" : "escala en cada nota";
                 case Fx.Rotate: return lang == 1 ? "поворот на каждую ноту" : "giro en cada nota";
                 case Fx.Move: return lang == 1 ? "сдвиг на каждую ноту" : "desplazamiento en cada nota";
@@ -6743,9 +6759,8 @@ namespace FlpToVideo
     }
 
     /// <summary>
-    /// Semi-Manual Pan/Crop — full Otomad Helper video params panel:
-    /// Fade in/out, Glow, size, rotation, X/Y shift, with curve combos.
-    /// Motion is applied via ScaleBy/MoveBy/RotateBy (see Motion.ApplyOtomadSemi).
+    /// Semi-Manual Pan/Crop settings: fade in/out, glow, size, rotation, X/Y shift, with curve combos.
+    /// Applied via ScaleBy / MoveBy / RotateBy (see Motion.ApplySemiPanCrop).
     /// </summary>
     internal sealed class SemiPanCropDialog : Form
     {
@@ -6755,13 +6770,14 @@ namespace FlpToVideo
         ComboBox fadeInCurve, fadeOutCurve, glowCurve, sizeCurve;
         static int D(double v) { return Theme.D(v); }
 
-        // Otomad Helper order: Linear, Fast, Slow, Smooth, Sharp
-        static readonly string[] CurveNames = { "Linear", "Fast", "Slow", "Smooth", "Sharp" };
-
         SemiPanCropDialog(EffectSpec s)
         {
+            int lang = Ui.LangIndex;
+            if (lang < 0 || lang > 2) lang = 0;
+            string[] curves = CurveNames(lang);
+
             spec = s;
-            Text = "Semi-Manual Pan/Crop";
+            Text = DialogTitle(lang);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -6780,18 +6796,18 @@ namespace FlpToVideo
             int contentW = pad + labelW + D(6) + trackW + D(6) + numW + D(6) + curveW + pad;
             int y = D(12);
 
-            fadeIn = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Fade in", Clamp(s.A, 0, 100), 0, 100, true, out fadeInCurve);
-            fadeOut = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Fade out", Clamp(s.B, 0, 100), 0, 100, true, out fadeOutCurve);
-            glow = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Glow", Clamp(s.C, -100, 100), -100, 100, true, out glowCurve);
-            glowBright = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Glow brightness", Clamp(s.D, 0, 200), 0, 200, false, out _unusedCurve);
-            startSize = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start size", Clamp(start.Zoom, 0, 200), 0, 200, true, out sizeCurve);
-            endSize = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End size", Clamp(end.Zoom, 0, 200), 0, 200, false, out _unusedCurve);
-            startRot = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start rotation", Clamp(start.Angle, -360, 360), -360, 360, false, out _unusedCurve);
-            endRot = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End rotation", Clamp(end.Angle, -360, 360), -360, 360, false, out _unusedCurve);
-            startX = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start X shift", Clamp(start.X, -100, 100), -100, 100, false, out _unusedCurve);
-            endX = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End X shift", Clamp(end.X, -100, 100), -100, 100, false, out _unusedCurve);
-            startY = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start Y shift", Clamp(start.Y, -100, 100), -100, 100, false, out _unusedCurve);
-            endY = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End Y shift", Clamp(end.Y, -100, 100), -100, 100, false, out _unusedCurve);
+            fadeIn = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Fade in", "Появление", "Fundido de entrada"), Clamp(s.A, 0, 100), 0, 100, true, out fadeInCurve);
+            fadeOut = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Fade out", "Исчезновение", "Fundido de salida"), Clamp(s.B, 0, 100), 0, 100, true, out fadeOutCurve);
+            glow = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Glow", "Свечение", "Brillo"), Clamp(s.C, -100, 100), -100, 100, true, out glowCurve);
+            glowBright = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Glow brightness", "Яркость свечения", "Intensidad del brillo"), Clamp(s.D, 0, 200), 0, 200, false, out _unusedCurve);
+            startSize = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Start size", "Начальный размер", "Tamaño inicial"), Clamp(start.Zoom, 0, 200), 0, 200, true, out sizeCurve);
+            endSize = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "End size", "Конечный размер", "Tamaño final"), Clamp(end.Zoom, 0, 200), 0, 200, false, out _unusedCurve);
+            startRot = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Start rotation", "Начальный поворот", "Rotación inicial"), Clamp(start.Angle, -360, 360), -360, 360, false, out _unusedCurve);
+            endRot = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "End rotation", "Конечный поворот", "Rotación final"), Clamp(end.Angle, -360, 360), -360, 360, false, out _unusedCurve);
+            startX = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Start X shift", "Начальный сдвиг X", "Desplazamiento X inicial"), Clamp(start.X, -100, 100), -100, 100, false, out _unusedCurve);
+            endX = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "End X shift", "Конечный сдвиг X", "Desplazamiento X final"), Clamp(end.X, -100, 100), -100, 100, false, out _unusedCurve);
+            startY = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "Start Y shift", "Начальный сдвиг Y", "Desplazamiento Y inicial"), Clamp(start.Y, -100, 100), -100, 100, false, out _unusedCurve);
+            endY = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, L(lang, "End Y shift", "Конечный сдвиг Y", "Desplazamiento Y final"), Clamp(end.Y, -100, 100), -100, 100, false, out _unusedCurve);
 
             SetCurve(fadeInCurve, s.Axis);
             SetCurve(fadeOutCurve, s.Pattern);
@@ -6800,8 +6816,8 @@ namespace FlpToVideo
 
             y += D(8);
             int btnH = D(30), btnY = y;
-            Btn ok = new Btn("OK", BtnKind.Primary);
-            Btn cancel = new Btn("Cancel", BtnKind.Secondary);
+            Btn ok = new Btn(L(lang, "OK", "ОК", "Aceptar"), BtnKind.Primary);
+            Btn cancel = new Btn(L(lang, "Cancel", "Отмена", "Cancelar"), BtnKind.Secondary);
             ok.SetBounds(contentW - D(168), btnY, D(72), btnH);
             cancel.SetBounds(contentW - D(88), btnY, D(76), btnH);
             ok.Click += delegate { Commit(); DialogResult = DialogResult.OK; Close(); };
@@ -6836,7 +6852,7 @@ namespace FlpToVideo
                 ComboBox cb = new ComboBox();
                 cb.DropDownStyle = ComboBoxStyle.DropDownList;
                 try { cb.Font = Theme.Base; } catch { }
-                cb.Items.AddRange(CurveNames);
+                cb.Items.AddRange(CurveNames(Ui.LangIndex));
                 cb.SelectedIndex = 0;
                 cb.SetBounds(row.Right + D(6), y + Math.Max(0, (rowH - D(26)) / 2), D(78), D(26));
                 Controls.Add(cb);
@@ -6849,7 +6865,31 @@ namespace FlpToVideo
         static void SetCurve(ComboBox cb, int index)
         {
             if (cb == null) return;
-            try { cb.SelectedIndex = Math.Max(0, Math.Min(CurveNames.Length - 1, index)); } catch { }
+            try
+            {
+                int n = cb.Items.Count > 0 ? cb.Items.Count : 5;
+                cb.SelectedIndex = Math.Max(0, Math.Min(n - 1, index));
+            }
+            catch { }
+        }
+
+        static string L(int lang, string en, string ru, string es)
+        {
+            if (lang == 1) return ru;
+            if (lang == 2) return es;
+            return en;
+        }
+
+        static string DialogTitle(int lang)
+        {
+            return L(lang, "Semi-Manual Pan/Crop", "Полуручной Pan/Crop", "Pan/Crop semi-manual");
+        }
+
+        static string[] CurveNames(int lang)
+        {
+            if (lang == 1) return new string[] { "Линейная", "Быстрая", "Медленная", "Плавная", "Резкая" };
+            if (lang == 2) return new string[] { "Lineal", "Rápida", "Lenta", "Suave", "Brusca" };
+            return new string[] { "Linear", "Fast", "Slow", "Smooth", "Sharp" };
         }
 
         static int GetCurve(ComboBox cb)
@@ -6898,15 +6938,16 @@ namespace FlpToVideo
                 string msg = ex.GetType().Name + ": " + ex.Message;
                 if (ex.InnerException != null) msg += "\n\nInner: " + ex.InnerException.Message;
                 msg += "\n\n" + ex.StackTrace;
-                try { MessageBox.Show(owner, msg, "Semi-Manual Pan/Crop", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-                catch { MessageBox.Show(msg, "Semi-Manual Pan/Crop"); }
+                string title = DialogTitle(Ui.LangIndex);
+                try { MessageBox.Show(owner, msg, title, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                catch { MessageBox.Show(msg, title); }
                 return false;
             }
         }
     }
 
     /// <summary>
-    /// Custom-painted slider + numeric box (no WinForms TrackBar — avoids the white themed background).
+    /// Custom-painted slider + numeric box (no system TrackBar white background).
     /// </summary>
     internal sealed class SliderRow : Panel
     {
@@ -7407,6 +7448,7 @@ namespace FlpToVideo
         public event EventHandler RemoveRequested;
         readonly IconBtn remove;
         readonly ToolTip tips;
+        readonly Label nameLbl;
         int cursor;
 
         static int D(double v) { return Theme.D(v); }
@@ -7419,9 +7461,9 @@ namespace FlpToVideo
             DoubleBuffered = true;
             Height = D(36);
 
-            Label name = MakeLabel(FxInfo.Name(spec.Type), Theme.Semi, Theme.Text, D(92));
-            name.Left = D(12);
-            if (tips != null) tips.SetToolTip(name, FxInfo.Hint(spec.Type));
+            nameLbl = MakeLabel(FxInfo.Name(spec.Type), Theme.Semi, Theme.Text, D(92));
+            nameLbl.Left = D(12);
+            if (tips != null) tips.SetToolTip(nameLbl, FxInfo.Hint(spec.Type));
             cursor = D(108);
 
             switch (spec.Type)
@@ -7537,6 +7579,15 @@ namespace FlpToVideo
         }
 
         string KeyCount() { return Spec.Keys.Count + (Spec.Keys.Count == 1 ? " keyframe" : " keyframes"); }
+        public void RefreshLanguage()
+        {
+            if (nameLbl != null)
+            {
+                nameLbl.Text = FxInfo.Name(Spec.Type);
+                if (tips != null) tips.SetToolTip(nameLbl, FxInfo.Hint(Spec.Type));
+            }
+        }
+
         string SemiSummary()
         {
             Pose a = Spec.Keys.Count > 0 ? Spec.Keys[0].P : new Pose(100, 0, 0, 0);
