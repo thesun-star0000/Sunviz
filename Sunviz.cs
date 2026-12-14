@@ -1,9 +1,9 @@
 ﻿/*
- * Sunviz  v1.2
+ * Sunviz  v1.4
  * Sunviz: FL Studio project -> video placement for VEGAS Pro 16 and newer.
  *
- * The FL Studio sibling of MIDI to Video: instead of a MIDI export it reads the .flp itself
- * (through flp2json.exe, built on PyFLP), so it knows what MIDI loses:
+ * Reads FL Studio projects (.flp via flp2json.exe / PyFLP) and Standard MIDI files (.mid / .midi).
+ * FLP keeps what MIDI loses:
  *   - step-sequencer hits get a real length instead of "held until the song ends"
  *   - slide notes don't start a new clip (optionally they get a zoom pop)
  *   - audio clips chopped in the playlist are cut from the same spot of the source clip
@@ -129,8 +129,8 @@ namespace FlpToVideo
         {
             using (OpenFileDialog d = new OpenFileDialog())
             {
-                d.Title = "Open FL Studio project or ZIP archive";
-                d.Filter = "FL Studio project or ZIP (*.flp;*.zip)|*.flp;*.zip|FL Studio projects (*.flp)|*.flp|ZIP archives (*.zip)|*.zip|All files (*.*)|*.*";
+                d.Title = "Open FL Studio project, MIDI, or ZIP";
+                d.Filter = "Supported projects (*.flp;*.mid;*.midi;*.zip)|*.flp;*.mid;*.midi;*.zip|FL Studio projects (*.flp)|*.flp|MIDI files (*.mid;*.midi)|*.mid;*.midi|ZIP archives (*.zip)|*.zip|All files (*.*)|*.*";
                 try
                 {
                     if (!string.IsNullOrEmpty(last))
@@ -154,7 +154,7 @@ namespace FlpToVideo
             using (Button ok = new Button())
             using (Button cancel = new Button())
             {
-                f.Text = "Sunviz — Select FLP";
+                f.Text = "Sunviz — Select project";
                 f.StartPosition = FormStartPosition.CenterParent;
                 f.FormBorderStyle = FormBorderStyle.FixedDialog;
                 f.MinimizeBox = false; f.MaximizeBox = false;
@@ -214,6 +214,7 @@ namespace FlpToVideo
         public int Root = 60;             // FL key that plays the clip as-is (60 = C5)
         public int LongMode;              // 0 extend, 1 freeze, 2 stretch
         public bool Velocity = true;      // velocity -> opacity
+        public bool ChordMultitrack;       // simultaneous notes -> separate tracks (like Otomad Helper "复音多轨")
         public double Scale = 1;          // tempo override (time multiplier)
         public readonly List<EffectSpec> Effects = new List<EffectSpec>();
         public SourceClip Default;        // the clip selected on the timeline (may be null)
@@ -819,6 +820,327 @@ namespace FlpToVideo
         public bool HasMuted { get { return MutedTracks.Count > 0 || MutedClips > 0; } }
     }
 
+    /// <summary>
+    /// Standard MIDI File reader (format 0/1). Builds the same Song / Part / Note model as FLP so
+    /// the rest of Sunviz (placement, effects, chord multitrack, …) works unchanged.
+    /// </summary>
+    internal static class MidiReader
+    {
+        public static FlpProject Load(string path)
+        {
+            byte[] data;
+            try { data = File.ReadAllBytes(path); }
+            catch (Exception ex) { throw new UserError("Couldn't read \"" + Path.GetFileName(path) + "\".\n\n" + ex.Message); }
+
+            if (data.Length < 14 || data[0] != (byte)'M' || data[1] != (byte)'T' || data[2] != (byte)'h' || data[3] != (byte)'d')
+                throw new UserError("\"" + Path.GetFileName(path) + "\" is not a valid Standard MIDI File.");
+
+            int pos = 4;
+            int hdrLen = ReadBe32(data, ref pos);
+            if (hdrLen < 6) throw new UserError("MIDI header is truncated.");
+            int format = ReadBe16(data, ref pos);
+            int nTracks = ReadBe16(data, ref pos);
+            int division = ReadBe16(data, ref pos);
+            // Skip any extra header bytes
+            pos = 8 + hdrLen; // 'MThd'(4) + length field already consumed differently — recompute:
+            // After reading MThd, pos was 4; ReadBe32 moved to 8; then 6 bytes of header → pos=14 for standard.
+            pos = 4 + 4 + hdrLen;
+
+            if ((division & 0x8000) != 0)
+                throw new UserError("SMPTE-timed MIDI files are not supported. Export the file with PPQ timing.");
+            int ppq = Math.Max(1, division);
+
+            List<MidiTrack> tracks = new List<MidiTrack>();
+            for (int t = 0; t < nTracks && pos + 8 <= data.Length; t++)
+            {
+                if (data[pos] != (byte)'M' || data[pos + 1] != (byte)'T' || data[pos + 2] != (byte)'r' || data[pos + 3] != (byte)'k')
+                    break;
+                pos += 4;
+                int chunkLen = ReadBe32(data, ref pos);
+                int chunkEnd = Math.Min(data.Length, pos + chunkLen);
+                MidiTrack tr = ParseTrack(data, pos, chunkEnd, t);
+                pos = chunkEnd;
+                tracks.Add(tr);
+            }
+
+            // Collect tempo map from all tracks (usually track 0)
+            List<double[]> tempo = new List<double[]>();
+            tempo.Add(new double[] { 0, 120 });
+            foreach (MidiTrack tr in tracks)
+            {
+                foreach (TempoEv te in tr.Tempos)
+                {
+                    double bpm = te.UsPerQuarter > 0 ? 60000000.0 / te.UsPerQuarter : 120;
+                    if (te.Tick == 0) tempo[0][1] = bpm;
+                    else tempo.Add(new double[] { te.Tick, bpm });
+                }
+            }
+            tempo.Sort(delegate (double[] a, double[] b) { return a[0].CompareTo(b[0]); });
+            // de-dup same tick
+            List<double[]> tempoClean = new List<double[]>();
+            foreach (double[] c in tempo)
+            {
+                if (tempoClean.Count > 0 && tempoClean[tempoClean.Count - 1][0] == c[0])
+                    tempoClean[tempoClean.Count - 1][1] = c[1];
+                else
+                    tempoClean.Add(c);
+            }
+
+            Song song = new Song();
+            song.Path = path;
+            song.FileName = Path.GetFileName(path);
+            song.Arrangement = "MIDI";
+            song.Ppq = ppq;
+            song.Tempo = new TempoMap(tempoClean, ppq);
+            song.Bpm = song.Tempo.FirstBpm;
+            song.TempoVaries = song.Tempo.Varies;
+
+            int partIndex = 0;
+            if (format == 0 && tracks.Count == 1)
+            {
+                // Format 0: one track, split by channel
+                Dictionary<int, Part> byCh = new Dictionary<int, Part>();
+                foreach (MidiNote mn in tracks[0].Notes)
+                {
+                    Part part;
+                    if (!byCh.TryGetValue(mn.Channel, out part))
+                    {
+                        part = new Part();
+                        part.Channel = mn.Channel;
+                        part.Name = "Channel " + (mn.Channel + 1);
+                        byCh[mn.Channel] = part;
+                    }
+                    AddNote(part, mn);
+                }
+                List<int> chKeys = new List<int>(byCh.Keys);
+                chKeys.Sort();
+                foreach (int ch in chKeys)
+                {
+                    Part p = byCh[ch];
+                    FinishPart(p);
+                    if (p.Notes.Count > 0) song.Parts.Add(p);
+                }
+            }
+            else
+            {
+                foreach (MidiTrack tr in tracks)
+                {
+                    if (tr.Notes.Count == 0) continue;
+                    Part part = new Part();
+                    part.Channel = partIndex++;
+                    part.Name = tr.Name.Length > 0 ? tr.Name : ("Track " + (tr.Index + 1));
+                    foreach (MidiNote mn in tr.Notes) AddNote(part, mn);
+                    FinishPart(part);
+                    song.Parts.Add(part);
+                }
+            }
+
+            if (song.Parts.Count == 0)
+                throw new UserError("\"" + Path.GetFileName(path) + "\" has no notes.");
+
+            FlpProject proj = new FlpProject();
+            proj.Path = path;
+            proj.FileName = Path.GetFileName(path);
+            proj.Version = "MIDI format " + format + " · " + ppq + " PPQ";
+            proj.Arrangements.Add(song);
+            proj.Current = 0;
+            return proj;
+        }
+
+        static void AddNote(Part part, MidiNote mn)
+        {
+            Note n = new Note();
+            n.Start = mn.Start;
+            n.End = Math.Max(mn.Start + 1, mn.End);
+            n.Key = mn.Key;
+            n.Vel = Math.Max(1, Math.Min(127, mn.Vel));
+            n.Flags = 0;
+            part.Notes.Add(n);
+        }
+
+        static void FinishPart(Part part)
+        {
+            part.Notes.Sort(delegate (Note a, Note b)
+            {
+                int c = a.Start.CompareTo(b.Start);
+                return c != 0 ? c : a.Key.CompareTo(b.Key);
+            });
+            part.MaxVel = 1;
+            foreach (Note n in part.Notes) if (n.Vel > part.MaxVel) part.MaxVel = n.Vel;
+            part.Hits = part.CountHits(false);
+            part.MutedHits = 0;
+        }
+
+        sealed class MidiNote
+        {
+            public long Start, End;
+            public int Key, Vel, Channel;
+        }
+        sealed class TempoEv
+        {
+            public long Tick;
+            public int UsPerQuarter;
+        }
+        sealed class MidiTrack
+        {
+            public int Index;
+            public string Name = "";
+            public readonly List<MidiNote> Notes = new List<MidiNote>();
+            public readonly List<TempoEv> Tempos = new List<TempoEv>();
+        }
+        struct OpenNote
+        {
+            public long Start;
+            public int Vel;
+        }
+
+        static MidiTrack ParseTrack(byte[] data, int pos, int end, int index)
+        {
+            MidiTrack tr = new MidiTrack();
+            tr.Index = index;
+            long tick = 0;
+            int running = -1;
+            // key = channel<<8 | note
+            Dictionary<int, OpenNote> open = new Dictionary<int, OpenNote>();
+
+            while (pos < end)
+            {
+                long delta = ReadVlq(data, ref pos, end);
+                tick += delta;
+                if (pos >= end) break;
+                int status = data[pos];
+                if (status < 0x80)
+                {
+                    if (running < 0) break;
+                    // running status — don't advance pos; data byte is current
+                }
+                else
+                {
+                    pos++;
+                    running = status;
+                }
+
+                int st = running;
+                if (st == 0xFF)
+                {
+                    if (pos >= end) break;
+                    int type = data[pos++];
+                    int len = (int)ReadVlq(data, ref pos, end);
+                    int metaEnd = Math.Min(end, pos + len);
+                    if (type == 0x51 && len >= 3) // Set Tempo
+                    {
+                        int us = (data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2];
+                        TempoEv te = new TempoEv();
+                        te.Tick = tick;
+                        te.UsPerQuarter = us;
+                        tr.Tempos.Add(te);
+                    }
+                    else if ((type == 0x03 || type == 0x01) && len > 0 && tr.Name.Length == 0) // Track/sequence name or text
+                    {
+                        try { tr.Name = Encoding.Default.GetString(data, pos, len).Trim(); } catch { }
+                    }
+                    else if (type == 0x2F) // End of track
+                    {
+                        pos = metaEnd;
+                        break;
+                    }
+                    pos = metaEnd;
+                    running = -1; // meta clears running status
+                    continue;
+                }
+                if (st == 0xF0 || st == 0xF7) // SysEx
+                {
+                    int len = (int)ReadVlq(data, ref pos, end);
+                    pos = Math.Min(end, pos + len);
+                    running = -1;
+                    continue;
+                }
+
+                int eventType = st & 0xF0;
+                int channel = st & 0x0F;
+                if (eventType == 0x80 || eventType == 0x90)
+                {
+                    if (pos + 1 >= end) break;
+                    int note = data[pos++];
+                    int vel = data[pos++];
+                    int keyId = (channel << 8) | (note & 0x7F);
+                    if (eventType == 0x90 && vel > 0)
+                    {
+                        OpenNote on;
+                        on.Start = tick;
+                        on.Vel = vel;
+                        open[keyId] = on;
+                    }
+                    else
+                    {
+                        OpenNote on;
+                        if (open.TryGetValue(keyId, out on))
+                        {
+                            MidiNote mn = new MidiNote();
+                            mn.Start = on.Start;
+                            mn.End = Math.Max(on.Start + 1, tick);
+                            mn.Key = note & 0x7F;
+                            mn.Vel = on.Vel;
+                            mn.Channel = channel;
+                            tr.Notes.Add(mn);
+                            open.Remove(keyId);
+                        }
+                    }
+                }
+                else if (eventType == 0xA0 || eventType == 0xB0 || eventType == 0xE0)
+                {
+                    pos = Math.Min(end, pos + 2);
+                }
+                else if (eventType == 0xC0 || eventType == 0xD0)
+                {
+                    pos = Math.Min(end, pos + 1);
+                }
+                else
+                {
+                    // Unknown / system — stop using running status
+                    running = -1;
+                }
+            }
+
+            // Close hanging notes at last tick
+            foreach (KeyValuePair<int, OpenNote> kv in open)
+            {
+                MidiNote mn = new MidiNote();
+                mn.Start = kv.Value.Start;
+                mn.End = Math.Max(kv.Value.Start + 1, tick);
+                mn.Key = kv.Key & 0x7F;
+                mn.Vel = kv.Value.Vel;
+                mn.Channel = (kv.Key >> 8) & 0x0F;
+                tr.Notes.Add(mn);
+            }
+            return tr;
+        }
+
+        static int ReadBe16(byte[] d, ref int pos)
+        {
+            int v = (d[pos] << 8) | d[pos + 1];
+            pos += 2;
+            return v;
+        }
+        static int ReadBe32(byte[] d, ref int pos)
+        {
+            int v = (d[pos] << 24) | (d[pos + 1] << 16) | (d[pos + 2] << 8) | d[pos + 3];
+            pos += 4;
+            return v;
+        }
+        static long ReadVlq(byte[] d, ref int pos, int end)
+        {
+            long v = 0;
+            for (int i = 0; i < 4 && pos < end; i++)
+            {
+                byte b = d[pos++];
+                v = (v << 7) | (b & 0x7F);
+                if ((b & 0x80) == 0) break;
+            }
+            return v;
+        }
+    }
+
     internal sealed class FlpProject
     {
         public string Path = "", FileName = "", Version = "";
@@ -827,6 +1149,14 @@ namespace FlpToVideo
 
         public static FlpProject Load(string path)
         {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                throw new UserError("File not found:\n" + path);
+
+            string ext = System.IO.Path.GetExtension(path) ?? "";
+            // ---- MIDI: parsed in-process (no flp2json) ----
+            if (IsMidiExtension(ext))
+                return MidiReader.Load(path);
+
             string exe = FindTool();
             if (exe == null)
                 throw new UserError("flp2json.exe wasn't found.\n\nKeep it in the same folder as this script:\n" + ScriptDir());
@@ -836,20 +1166,27 @@ namespace FlpToVideo
             string projectPath = path;
             try
             {
-                if (string.Equals(System.IO.Path.GetExtension(path), ".zip", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase))
                 {
                     extractDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Sunviz_" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(extractDir);
                     ExtractZip(path, extractDir);
-                    string[] projects = Directory.GetFiles(extractDir, "*.flp", SearchOption.AllDirectories);
+                    List<string> found = new List<string>();
+                    found.AddRange(Directory.GetFiles(extractDir, "*.flp", SearchOption.AllDirectories));
+                    found.AddRange(Directory.GetFiles(extractDir, "*.mid", SearchOption.AllDirectories));
+                    found.AddRange(Directory.GetFiles(extractDir, "*.midi", SearchOption.AllDirectories));
+                    string[] projects = found.ToArray();
                     Array.Sort(projects, StringComparer.OrdinalIgnoreCase);
                     if (projects.Length == 0)
-                        throw new UserError("The ZIP archive does not contain an FL Studio project (.flp).");
+                        throw new UserError("The ZIP archive does not contain an FL Studio project (.flp) or a MIDI file (.mid / .midi).");
                     projectPath = Ui.ChooseProject(null, projects);
-                    if (projectPath == null) throw new UserError("No FL Studio project was selected from the ZIP archive.");
+                    if (projectPath == null) throw new UserError("No project was selected from the ZIP archive.");
+                    string pext = System.IO.Path.GetExtension(projectPath) ?? "";
+                    if (IsMidiExtension(pext))
+                        return MidiReader.Load(projectPath);
                 }
                 if (!string.Equals(System.IO.Path.GetExtension(projectPath), ".flp", StringComparison.OrdinalIgnoreCase))
-                    throw new UserError("Please select an FL Studio project (.flp) or a ZIP archive (.zip).");
+                    throw new UserError("Please select an FL Studio project (.flp), a MIDI file (.mid / .midi), or a ZIP archive.");
 
                 ProcessStartInfo psi = new ProcessStartInfo(exe, Quote(projectPath) + " " + Quote(json));
                 psi.UseShellExecute = false;
@@ -1045,6 +1382,12 @@ namespace FlpToVideo
         static string ScriptDir()
         {
             try { return System.IO.Path.GetDirectoryName(Script.File); } catch { return ""; }
+        }
+
+        static bool IsMidiExtension(string ext)
+        {
+            return string.Equals(ext, ".mid", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ext, ".midi", StringComparison.OrdinalIgnoreCase);
         }
 
         static string FindTool()
@@ -1284,6 +1627,7 @@ namespace FlpToVideo
     {
         public double StartMs, LenMs, Opacity;
         public int Index;                 // 0-based note number on its track (drives alternating effects)
+        public int Lane;                  // chord multitrack: voice/lane index (0 = bottom of stack within the part)
         public double SrcMs;              // audio clips: where in the source clip to start (ms of the sample)
         public double Rate = 1;           // audio clips: speed relative to the source clip
         public SourceClip Source;         // which clip to copy (the channel's subclip or the selected clip)
@@ -1349,7 +1693,9 @@ namespace FlpToVideo
                 if (n.Is(Note.Muted) && !job.IncludeMuted) continue;
                 if (!part.Clips && n.Is(Note.Slide) && slidesMerge) { slideNotes.Add(n); continue; }
                 Hit last = hits.Count > 0 ? hits[hits.Count - 1] : null;
-                if (last != null && last.Start == n.Start)
+                // Chord multitrack: keep every simultaneous note as its own hit (lanes assigned later).
+                // Default: collapse a chord to one clip (loudest velocity, longest length).
+                if (!job.ChordMultitrack && last != null && last.Start == n.Start)
                 {
                     if (n.End > last.End) last.End = n.End;
                     if (n.Vel > last.Vel) { last.Vel = n.Vel; last.Key = n.Key; } // a chord pitches to its loudest note
@@ -1382,21 +1728,29 @@ namespace FlpToVideo
                 owner.Slides.Add(n.Start > owner.Start ? n.Start : n.End);
             }
 
+            // When chord multitrack is on, each simultaneous / overlapping note keeps its full length
+            // and is later routed to its own track (Otomad Helper 复音多轨). Cutting at the next hit
+            // would zero-out same-start chord members and truncate true polyphony.
+            bool multi = job.ChordMultitrack;
+
             List<Placement> result = new List<Placement>(hits.Count);
             bool toggled = false;
             for (int i = 0; i < hits.Count; i++)
             {
                 Hit h = hits[i];
                 long start = h.Start, end = h.End;
-                bool hasNext = i + 1 < hits.Count;
-                long next = hasNext ? hits[i + 1].Start : long.MaxValue;
+                // Next hit that *starts later* (skip same-start chord siblings)
+                long nextStart = long.MaxValue;
+                for (int j = i + 1; j < hits.Count; j++)
+                    if (hits[j].Start > start) { nextStart = hits[j].Start; break; }
+                bool hasLater = nextStart < long.MaxValue;
                 double sampleMs = -1;     // a fixed length in real ms (step hits set to "Sample length")
 
                 if (h.Step)
                 {
                     if (job.StepLen == StepUntilNext)
                     {
-                        if (hasNext) end = next;
+                        if (hasLater) end = nextStart;
                         else if (part.SampleMs > 0) sampleMs = part.SampleMs;
                         else end = start + LengthTicks(5, q);
                     }
@@ -1415,7 +1769,9 @@ namespace FlpToVideo
                 Placement pl = new Placement();
                 pl.StartMs = song.Tempo.TickToMs(start) * scale;
                 double endMs = sampleMs > 0 ? pl.StartMs + sampleMs : song.Tempo.TickToMs(end) * scale;
-                if (hasNext) endMs = Math.Min(endMs, song.Tempo.TickToMs(next) * scale);
+                // Single-track mode: still end where the next (later) note starts so clips don't stack.
+                // Chord multitrack: keep full length — overlaps go to other tracks (like O.H TrackHelper).
+                if (!multi && hasLater) endMs = Math.Min(endMs, song.Tempo.TickToMs(nextStart) * scale);
                 pl.LenMs = Math.Max(1, endMs - pl.StartMs);
                 pl.Opacity = h.Vel / (double)Math.Max(1, part.MaxVel);
                 pl.Index = i;
@@ -1445,7 +1801,46 @@ namespace FlpToVideo
                 if (h.Slides.Count % 2 == 1) toggled = !toggled;   // Toggle: every slide flips the pose on/off, clip to clip
                 result.Add(pl);
             }
+            if (job.ChordMultitrack && result.Count > 0)
+                AssignChordLanes(result);
             return result;
+        }
+
+        /// <summary>
+        /// Otomad Helper TrackHelper-style allocation: for each note (in start order), pick the first
+        /// lane whose last event has already ended; otherwise open a new lane. Same rule as
+        /// FindASuitableTrack when videoSingleTrack is false (复音多轨).
+        /// </summary>
+        static void AssignChordLanes(List<Placement> list)
+        {
+            // Stable order: earlier notes first, then lower pitch — matches typical OH stacking.
+            list.Sort(delegate (Placement a, Placement b)
+            {
+                int c = a.StartMs.CompareTo(b.StartMs);
+                if (c != 0) return c;
+                return a.Index.CompareTo(b.Index);
+            });
+            // ends[lane] = absolute end time of the last event placed on that lane (ms)
+            List<double> ends = new List<double>();
+            for (int i = 0; i < list.Count; i++)
+            {
+                Placement p = list[i];
+                double start = p.StartMs;
+                double end = p.StartMs + p.LenMs;
+                int lane = -1;
+                for (int L = 0; L < ends.Count; L++)
+                {
+                    // O.H: info.Length > Round(start) → skip; free when last end <= start
+                    if (ends[L] <= start + 0.01) { lane = L; break; }
+                }
+                if (lane < 0)
+                {
+                    lane = ends.Count;
+                    ends.Add(0);
+                }
+                ends[lane] = end;
+                p.Lane = lane;
+            }
         }
 
         /// <summary>Merges several channels onto one track: same-time hits keep the loudest, then re-cut.</summary>
@@ -1474,7 +1869,7 @@ namespace FlpToVideo
     //  Effects: model, presets
     // =========================================================================================
 
-    internal enum Fx { Zoom, Rotate, Move, Flip, Fade, Flash, Hue, HueSteps, Saturation, Contrast, Blur, Negative, Greyscale, Reverse, PanCrop }
+    internal enum Fx { Zoom, Rotate, Move, Flip, Fade, Flash, Hue, HueSteps, Saturation, Contrast, Blur, Negative, Greyscale, Reverse, PanCrop , SemiPanCrop }
 
     /// <summary>
     /// How the picture sits in the frame: Zoom in % (100 = as is), X/Y in % of the frame (+X right, +Y up),
@@ -1564,6 +1959,16 @@ namespace FlpToVideo
                     e.Keys.Add(new PoseKey(0, new Pose(115, 0, 0, 0)));
                     e.Keys.Add(new PoseKey(1, Pose.Identity));
                     break;
+                case Fx.SemiPanCrop:
+                    // Otomad Helper video params:
+                    // A=fadeIn%, B=fadeOut%, C=glow%, D=glowBright
+                    // Keys[0]: Zoom=startSize, X=HTrans, Y=VTrans, Angle=startRot
+                    // Keys[1]: Zoom=endSize, X=endH, Y=endV, Angle=endRot
+                    // Curve=size curve, Axis=fadeIn curve, Pattern=fadeOut curve (0 Linear,1 Fast,2 Slow,3 Smooth,4 Sharp)
+                    e.A = 0; e.B = 0; e.C = 0; e.D = 100; e.Curve = 3; e.Axis = 0; e.Pattern = 0;
+                    e.Keys.Add(new PoseKey(0, new Pose(100, 0, 0, 0)));
+                    e.Keys.Add(new PoseKey(1, new Pose(100, 0, 0, 0)));
+                    break;
                 case Fx.Zoom: e.A = 120; e.B = 100; break;
                 case Fx.Rotate: e.A = 15; e.B = 0; break;
                 case Fx.Move: e.A = -20; e.B = 0; break;
@@ -1635,7 +2040,7 @@ namespace FlpToVideo
     {
         public static readonly string[] GroupNames = { "MOTION", "COLOR", "LIGHT && TIME" }; // "&&" shows a single "&" in menus
         public static readonly Fx[][] Groups = {
-            new Fx[] { Fx.PanCrop, Fx.Zoom, Fx.Rotate, Fx.Move, Fx.Flip },
+            new Fx[] { Fx.PanCrop, Fx.SemiPanCrop, Fx.Zoom, Fx.Rotate, Fx.Move, Fx.Flip },
             new Fx[] { Fx.Hue, Fx.HueSteps, Fx.Saturation, Fx.Contrast, Fx.Negative, Fx.Greyscale },
             new Fx[] { Fx.Flash, Fx.Fade, Fx.Blur, Fx.Reverse } };
 
@@ -1646,6 +2051,7 @@ namespace FlpToVideo
                 case Fx.Hue: return "Hue shift";
                 case Fx.HueSteps: return "Hue steps";
                 case Fx.PanCrop: return "Pan/Crop";
+                case Fx.SemiPanCrop: return "Semi-Manual Pan/Crop";
                 default: return t.ToString();
             }
         }
@@ -1656,6 +2062,7 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: return "draw keyframes, like VEGAS Pan/Crop";
+                case Fx.SemiPanCrop: return "start/end size, rotation, X/Y shift (like Otomad Helper)";
                 case Fx.Zoom: return "scale in or out over each note";
                 case Fx.Rotate: return "turn over each note";
                 case Fx.Move: return "slide over each note";
@@ -1679,6 +2086,7 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: return "Keyframed camera box over each note, set by dragging like VEGAS Pan/Crop. Stacks with Zoom / Rotate / Move.";
+                case Fx.SemiPanCrop: return "Parametric Pan/Crop: start and end size, rotation, horizontal and vertical shift — same idea as Otomad Helper video motion params.";
                 case Fx.Zoom: return "Scales each clip from one size to another over its note (100% = normal).";
                 case Fx.Rotate: return "Rotates each clip over its note. Positive = clockwise.";
                 case Fx.Move: return "Slides each clip, in % of the frame. X: + is right. Y: + is up.";
@@ -1705,7 +2113,7 @@ namespace FlpToVideo
         public Pose SlidePose = new Pose(112, 0, 0, 0);
         public double SlideEaseMs = 150;
         public string CustomStart = "0:00.000";
-        public bool Velocity = true, IncludeMuted, Audio = true;
+        public bool Velocity = true, IncludeMuted, Audio = true, ChordMultitrack;
         public TrackMotionSpec TrackMotion = new TrackMotionSpec();
         public string Preset = "";
         public int WinW, WinH;            // 96-dpi units
@@ -1750,6 +2158,7 @@ namespace FlpToVideo
                         case "maxLength": s.MaxLen = Int(v, 0, Planner.LengthNames.Length - 1); break;
                         case "longNotes": s.LongMode = Int(v, 0, 2); break;
                         case "velocity": s.Velocity = v.Trim() != "0"; break;
+                        case "chords": s.ChordMultitrack = v.Trim() == "1"; break;
                         case "trackMotion": s.TrackMotion = TrackMotionSpec.Parse(v); break;
                         case "preset": s.Preset = v; break;
                         case "size": { string[] wh = v.Split('x'); if (wh.Length == 2) { s.WinW = Int(wh[0], 0, 10000); s.WinH = Int(wh[1], 0, 10000); } break; }
@@ -1788,6 +2197,7 @@ namespace FlpToVideo
                 l.Add("maxLength=" + MaxLen);
                 l.Add("longNotes=" + LongMode);
                 l.Add("velocity=" + (Velocity ? "1" : "0"));
+                l.Add("chords=" + (ChordMultitrack ? "1" : "0"));
                 l.Add("trackMotion=" + TrackMotion.Serialize());
                 l.Add("preset=" + Preset);
                 if (WinW > 0 && WinH > 0) l.Add("size=" + WinW + "x" + WinH);
@@ -1907,7 +2317,7 @@ namespace FlpToVideo
             List<string> missing = new List<string>();
             if (job.Get(Fx.Hue) != null || job.Get(Fx.HueSteps) != null || job.Get(Fx.Saturation) != null)
                 p.Hsl = Need(vegas, "hsladjust", "HSL Adjust", missing);
-            if (job.Get(Fx.Contrast) != null || job.Get(Fx.Flash) != null)
+            if (job.Get(Fx.Contrast) != null || job.Get(Fx.Flash) != null || SemiNeedsGlow(job))
                 p.BrightContrast = Need(vegas, "brightnessandcontrast", "Brightness and Contrast", missing);
             if (job.Get(Fx.Blur) != null) p.Blur = Need(vegas, "gaussianblur", "Gaussian Blur", missing);
             if (job.Get(Fx.Negative) != null) p.Invert = Need(vegas, "invert", "Invert", missing);
@@ -1916,6 +2326,12 @@ namespace FlpToVideo
                 throw new UserError("These built-in VEGAS video effects couldn't be found:\n\n  " +
                     string.Join("\n  ", missing.ToArray()) + "\n\nRemove the effects that use them and try again.");
             return p;
+        }
+
+        static bool SemiNeedsGlow(Job job)
+        {
+            EffectSpec s = job.Get(Fx.SemiPanCrop);
+            return s != null && Math.Abs(s.C) > 1e-9;
         }
 
         static PlugInNode Need(Vegas vegas, string id, string name, List<string> missing)
@@ -1967,8 +2383,41 @@ namespace FlpToVideo
             }
             if (job.NewTracks)
             {
-                plans.AddRange(each);
-                foreach (Part part in job.Parts) names.Add(part.Label);
+                if (job.ChordMultitrack)
+                {
+                    // One video track per polyphony lane (O.H: new tracks added above previous).
+                    // Lane 0 = first voice, lane N = top of stack → insert high lanes first so they end up above.
+                    for (int pi = 0; pi < job.Parts.Count; pi++)
+                    {
+                        List<Placement> all = each[pi];
+                        if (all.Count == 0) continue;
+                        int maxLane = 0;
+                        foreach (Placement p in all) if (p.Lane > maxLane) maxLane = p.Lane;
+                        for (int lane = maxLane; lane >= 0; lane--)
+                        {
+                            List<Placement> voice = new List<Placement>();
+                            int idx = 0;
+                            foreach (Placement p in all)
+                            {
+                                if (p.Lane != lane) continue;
+                                p.Index = idx++;
+                                voice.Add(p);
+                            }
+                            if (voice.Count == 0) continue;
+                            // Keep chronological order within the lane for alternating effects / playback
+                            voice.Sort(delegate (Placement a, Placement b) { return a.StartMs.CompareTo(b.StartMs); });
+                            for (int vi = 0; vi < voice.Count; vi++) voice[vi].Index = vi;
+                            plans.Add(voice);
+                            string suffix = maxLane > 0 ? " [" + (lane + 1) + "/" + (maxLane + 1) + "]" : "";
+                            names.Add(job.Parts[pi].Label + suffix);
+                        }
+                    }
+                }
+                else
+                {
+                    plans.AddRange(each);
+                    foreach (Part part in job.Parts) names.Add(part.Label);
+                }
             }
             else
             {
@@ -2188,6 +2637,11 @@ namespace FlpToVideo
         public static void Apply(VideoEvent ev, double len, Job job, Placement pl)
         {
             EffectSpec zoom = job.Get(Fx.Zoom), rot = job.Get(Fx.Rotate), move = job.Get(Fx.Move), flip = job.Get(Fx.Flip), pan = job.Get(Fx.PanCrop);
+            EffectSpec semi = job.Get(Fx.SemiPanCrop);
+            // Semi-Manual uses Otomad Helper's VideoMotion path (ScaleBy/MoveBy/RotateBy + fades).
+            // Applied first on the default keyframe(s); Zoom/Rotate/Move/Pan still stack on top if present.
+            if (semi != null)
+                ApplyOtomadSemi(ev, len, semi);
             bool flipH, flipV;
             FlipState(flip, pl.Index, out flipH, out flipV);
             List<double> slides = pl.SlideMs;
@@ -2316,6 +2770,119 @@ namespace FlpToVideo
         /// Pan/Crop moves the "camera" box, so everything is inverted: a smaller box = bigger picture.
         /// Directions are measured along the box's own axes so they stay right when flipped.
         /// </summary>
+        /// <summary>
+        /// Otomad Helper video motion (exact order from Otomad Helper.cs):
+        /// create key1 first (so it starts from identity), then ScaleBy/MoveBy/RotateBy on each key.
+        /// </summary>
+        static void ApplyOtomadSemi(VideoEvent ev, double len, EffectSpec semi)
+        {
+            if (ev == null || semi == null) return;
+            Pose start = (semi.Keys != null && semi.Keys.Count > 0) ? semi.Keys[0].P : new Pose(100, 0, 0, 0);
+            Pose end = (semi.Keys != null && semi.Keys.Count > 1) ? semi.Keys[semi.Keys.Count - 1].P : start;
+            double startSize = start.Zoom, endSize = end.Zoom;
+            double startH = start.X, endH = end.X, startV = start.Y, endV = end.Y;
+            double startRot = start.Angle, endRot = end.Angle;
+
+            bool twoKeys = Math.Abs(startSize - endSize) > 1e-6
+                || Math.Abs(startRot - endRot) > 1e-6
+                || Math.Abs(startH - endH) > 1e-6
+                || Math.Abs(startV - endV) > 1e-6;
+
+            VideoMotionKeyframes kfs = ev.VideoMotion.Keyframes;
+            if (kfs == null || kfs.Count == 0) return;
+            VideoMotionKeyframe key0 = kfs[0];
+
+            // Create the end key BEFORE transforming key0, so it inherits the unscaled media bounds
+            // (same order as Otomad Helper — otherwise ScaleBy compounds on a copy of key0).
+            VideoMotionKeyframe key1 = null;
+            if (twoKeys)
+            {
+                key1 = new VideoMotionKeyframe(Timecode.FromMilliseconds(Math.Max(1, len)));
+                kfs.Add(key1);
+            }
+
+            float width = key0.BottomRight.X - key0.TopLeft.X;
+            float height = key0.BottomRight.Y - key0.TopLeft.Y;
+            if (Math.Abs(width) < 1e-3) width = key0.BottomRight.X;
+            if (Math.Abs(height) < 1e-3) height = key0.BottomRight.Y;
+
+            ApplyOhMotionKey(key0, startSize, startH, startV, startRot, width, height);
+            key0.Type = OhKeyframeType(semi.Curve);
+            if (key1 != null)
+                ApplyOhMotionKey(key1, endSize, endH, endV, endRot, width, height);
+
+            // Fade in / out as % of clip length (Otomad Helper SetFadeBy PERCENT)
+            try
+            {
+                double fadeIn = Math.Max(0, Math.Min(100, semi.A));
+                double fadeOut = Math.Max(0, Math.Min(100, semi.B));
+                if (fadeIn > 0)
+                {
+                    ev.FadeIn.Length = Timecode.FromMilliseconds(len * fadeIn / 100.0);
+                    try { ev.FadeIn.Curve = OhCurveType(semi.Axis); } catch { }
+                }
+                if (fadeOut > 0)
+                {
+                    ev.FadeOut.Length = Timecode.FromMilliseconds(len * fadeOut / 100.0);
+                    try { ev.FadeOut.Curve = OhCurveType(semi.Pattern); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        static void ApplyOhMotionKey(VideoMotionKeyframe key, double sizePct, double hTrans, double vTrans, double rotDeg, float width, float height)
+        {
+            float ratio = (float)(Math.Max(0.01, sizePct) / 100.0);
+            key.ScaleBy(new VideoMotionVertex(ratio, ratio));
+            float mx = (float)(Math.Abs(1.0 - ratio) * width / 2.0 * hTrans / 100.0);
+            float my = (float)(Math.Abs(1.0 - ratio) * height / 2.0 * vTrans / 100.0);
+            if (Math.Abs(mx) > 1e-6 || Math.Abs(my) > 1e-6)
+                key.MoveBy(new VideoMotionVertex(mx, my));
+            if (Math.Abs(rotDeg) > 1e-9)
+                key.RotateBy(-rotDeg * Math.PI / 180.0);
+        }
+
+        static VideoKeyframeType OhKeyframeType(int index)
+        {
+            switch (index)
+            {
+                case 1: return VideoKeyframeType.Fast;
+                case 2: return VideoKeyframeType.Slow;
+                case 3: return VideoKeyframeType.Smooth;
+                case 4: return VideoKeyframeType.Sharp;
+                case 5: return VideoKeyframeType.Hold;
+                default: return VideoKeyframeType.Linear;
+            }
+        }
+
+        static CurveType OhCurveType(int index)
+        {
+            switch (index)
+            {
+                case 1: return CurveType.Fast;
+                case 2: return CurveType.Slow;
+                case 3: return CurveType.Smooth;
+                case 4: return CurveType.Sharp;
+                case 5: return CurveType.None;
+                default: return CurveType.Linear;
+            }
+        }
+
+        static OFXInterpolationType OhOfxType(int index)
+        {
+            switch (index)
+            {
+                case 1: return OFXInterpolationType.Fast;
+                case 2: return OFXInterpolationType.Slow;
+                case 3: return OFXInterpolationType.Smooth;
+                case 4: return OFXInterpolationType.Sharp;
+                case 5: return OFXInterpolationType.Hold;
+                default: return OFXInterpolationType.Linear;
+            }
+        }
+
+        public static OFXInterpolationType OhOfxTypePublic(int index) { return OhOfxType(index); }
+
         static void Transform(VideoMotionKeyframe k, bool flipH, bool flipV, double zoomPct, double degrees, double movePctX, double movePctY)
         {
             if (flipH || flipV) k.ScaleBy(new VideoMotionVertex(flipH ? -1f : 1f, flipV ? -1f : 1f));
@@ -2398,6 +2965,48 @@ namespace FlpToVideo
                 Animate(Param(gb, "HorizontalRange"), blur.A / 100, blur.B / 100, len, blur.Curve);
                 Animate(Param(gb, "VerticalRange"), blur.A / 100, blur.B / 100, len, blur.Curve);
             }
+
+            // Otomad Helper Glow: brightness (and contrast if bright>0) animated over glow% of clip
+            EffectSpec semi = job.Get(Fx.SemiPanCrop);
+            if (semi != null && Math.Abs(semi.C) > 1e-9 && p.BrightContrast != null)
+            {
+                try
+                {
+                    double glowPct = semi.C; // can be negative (reverse), like OH
+                    double bright = Generator.Clamp(semi.D, 0, 200) / 100.0;
+                    Effect bc = ev.Effects.AddEffect(p.BrightContrast);
+                    OFXDoubleParameter brightnessParam = Param(bc, "Brightness");
+                    OFXDoubleParameter contrastParam = Param(bc, "Contrast");
+                    OFXInterpolationType curve = Motion.OhOfxTypePublic(semi.Curve);
+                    ApplyOhGlow(brightnessParam, glowPct, bright, len, curve);
+                    if (semi.D > 0)
+                        ApplyOhGlow(contrastParam, glowPct, bright, len, curve);
+                }
+                catch { }
+            }
+        }
+
+        static void ApplyOhGlow(OFXDoubleParameter param, double glowPct, double bright, double len, OFXInterpolationType curve)
+        {
+            if (param == null || len <= 0) return;
+            param.IsAnimated = true;
+            if (glowPct > 0)
+            {
+                double dur = glowPct / 100.0 * len;
+                param.SetValueAtTime(Timecode.FromMilliseconds(0), bright);
+                param.SetValueAtTime(Timecode.FromMilliseconds(Math.Max(1, dur)), 0);
+                try { param.Keyframes[0].Interpolation = curve; } catch { }
+            }
+            else
+            {
+                double dur = (1.0 + glowPct / 100.0) * len;
+                if (dur < 0) dur = 0;
+                if (dur > len) dur = len;
+                param.SetValueAtTime(Timecode.FromMilliseconds(0), 0);
+                param.SetValueAtTime(Timecode.FromMilliseconds(Math.Max(1, dur)), 0);
+                param.SetValueAtTime(Timecode.FromMilliseconds(len), bright);
+                try { if (param.Keyframes.Count > 1) param.Keyframes[param.Keyframes.Count - 2].Interpolation = curve; } catch { }
+            }
         }
 
         static OFXDoubleParameter Param(Effect fx, string name)
@@ -2470,7 +3079,8 @@ namespace FlpToVideo
         ChannelList chList;
         Segmented startSeg, destSeg, longSeg, slideSeg, pitchSeg, mutedSeg;
         Dropdown arrDd, minDd, maxDd, stepDd, rootDd, presetDd, languageDd, themeDd;
-        Toggle opToggle, audioToggle;
+        Toggle opToggle, audioToggle, chordToggle;
+        Label chordKey;
         Btn trackMotionBtn;
         TrackMotionSpec trackMotionSpec = new TrackMotionSpec();
         PosePanel slidePose;
@@ -2542,7 +3152,7 @@ namespace FlpToVideo
             Dictionary<string, string[]> words = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
             {
                 { "Sunviz", new string[] { "Sunviz", "Sunviz", "Sunviz" } },
-                { "Change FLP…", new string[] { "Change FLP…", "Изменить FLP…", "Cambiar FLP…" } },
+                { "Change FLP…", new string[] { "Change FLP…", "Изменить проект…", "Cambiar proyecto…" } },
                 { "Arrangement", new string[] { "Arrangement", "Аранжировка", "Arreglo" } },
                 { "Choose language", new string[] { "Choose language", "Язык", "Idioma" } },
                 { "Theme", new string[] { "Theme", "Тема", "Tema" } },
@@ -2623,6 +3233,9 @@ namespace FlpToVideo
                 { "No effects — clips are placed as they are.", new string[] { "No effects — clips are placed as they are.", "Нет эффектов — клипы размещаются как есть.", "Sin efectos: los clips se colocan tal cual." } },
                 { "+  Add effect", new string[] { "+  Add effect", "+  Добавить эффект", "+  Añadir efecto" } },
                 { "Velocity sync", new string[] { "Velocity sync", "Синхр. Velocity", "Sinc. Velocity" } },
+                { "Chord multitrack", new string[] { "Chord multitrack", "Создание аккордов", "Multitrack acordes" } },
+                { "Semi-Manual Pan/Crop", new string[] { "Semi-Manual Pan/Crop", "Полуручной Pan/Crop", "Pan/Crop semi-manual" } },
+                { "Motion params…", new string[] { "Motion params…", "Параметры движения…", "Parámetros de movimiento…" } },
                 { "Opacity", new string[] { "Opacity", "Прозрачность", "Opacidad" } },
                 { "Until next hit", new string[] { "Until next hit", "До след. хита", "Hasta el sig." } },
                 { "Sample length", new string[] { "Sample length", "Длина сэмпла", "Long. muestra" } },
@@ -2931,6 +3544,12 @@ namespace FlpToVideo
             audioToggle.Checked = settings.Audio;
             audioToggle.Changed += delegate { SyncHints(); UpdateSummary(); };
             place.Controls.Add(audioToggle);
+            chordKey = Lbl(place, "Chord multitrack", Theme.Dim);
+            chordToggle = new Toggle();
+            chordToggle.Checked = settings.ChordMultitrack;
+            chordToggle.Changed += delegate { SyncHints(); UpdateSummary(); };
+            place.Controls.Add(chordToggle);
+            tips.SetToolTip(chordToggle, "On: simultaneous notes (chords) are placed on separate video tracks, one voice per track (like Otomad Helper 复音多轨). Off: a chord collapses to one clip.");
             opKey = Lbl(place, "Velocity sync", Theme.Dim);
             opToggle = new Toggle();
             opToggle.Checked = settings.Velocity;
@@ -3170,6 +3789,8 @@ namespace FlpToVideo
             destSeg.SetBounds(valX, y, destW, row);
             audioKey.SetBounds(destSeg.Right + D(16), y, Math.Max(D(44), TextWidth(audioKey.Text) + D(8)), row);
             audioToggle.SetBounds(audioKey.Right + D(4), y + (row - D(18)) / 2, D(34), D(18));
+            chordKey.SetBounds(audioToggle.Right + D(16), y, Math.Max(D(90), TextWidth(chordKey.Text) + D(8)), row);
+            chordToggle.SetBounds(chordKey.Right + D(4), y + (row - D(18)) / 2, D(34), D(18));
             y += D(PITCH);
             opKey.SetBounds(pad, y, key, row);
             opToggle.SetBounds(valX, y + (row - D(18)) / 2, D(34), D(18));
@@ -3502,6 +4123,7 @@ namespace FlpToVideo
             j.Audio = audioToggle.Checked && audioToggle.Enabled;
             j.LongMode = longSeg.Value;
             j.Velocity = opToggle.Checked;
+            j.ChordMultitrack = chordToggle.Checked;
             j.TrackMotion = trackMotionSpec != null ? trackMotionSpec.Clone() : new TrackMotionSpec();
             bool retimed = bpmBox.Value > 0 && Math.Abs(bpmBox.Value - bpmShown) > 1e-9;
             j.Scale = retimed ? bpmShown / bpmBox.Value : 1;
@@ -3529,6 +4151,7 @@ namespace FlpToVideo
             st.MaxLen = maxDd.Value;
             st.LongMode = longSeg.Value;
             st.Velocity = opToggle.Checked;
+            st.ChordMultitrack = chordToggle.Checked;
             st.TrackMotion = trackMotionSpec != null ? trackMotionSpec.Clone() : new TrackMotionSpec();
             st.Preset = presetDd.Value >= 0 ? presetDd.Items[presetDd.Value] : "";
             st.Checked.Clear();
@@ -3654,6 +4277,7 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: ru = new[] { "Pan/Crop" }; es = new[] { "Pan/Crop" }; break;
+                case Fx.SemiPanCrop: ru = new[] { "Полуручной Pan/Crop" }; es = new[] { "Pan/Crop semi-manual" }; break;
                 case Fx.Zoom: ru = new[] { "Масштаб" }; es = new[] { "Zoom" }; break;
                 case Fx.Rotate: ru = new[] { "Поворот" }; es = new[] { "Rotar" }; break;
                 case Fx.Move: ru = new[] { "Сдвиг" }; es = new[] { "Mover" }; break;
@@ -3680,6 +4304,7 @@ namespace FlpToVideo
             switch (t)
             {
                 case Fx.PanCrop: return lang == 1 ? "ключевые кадры, как Pan/Crop" : "fotogramas clave, como Pan/Crop";
+                case Fx.SemiPanCrop: return lang == 1 ? "старт/конец размер, поворот, сдвиг X/Y" : "inicio/fin tamaño, rotación, desplazamiento X/Y";
                 case Fx.Zoom: return lang == 1 ? "масштаб на каждую ноту" : "escala en cada nota";
                 case Fx.Rotate: return lang == 1 ? "поворот на каждую ноту" : "giro en cada nota";
                 case Fx.Move: return lang == 1 ? "сдвиг на каждую ноту" : "desplazamiento en cada nota";
@@ -6117,6 +6742,382 @@ namespace FlpToVideo
         }
     }
 
+    /// <summary>
+    /// Semi-Manual Pan/Crop — full Otomad Helper video params panel:
+    /// Fade in/out, Glow, size, rotation, X/Y shift, with curve combos.
+    /// Motion is applied via ScaleBy/MoveBy/RotateBy (see Motion.ApplyOtomadSemi).
+    /// </summary>
+    internal sealed class SemiPanCropDialog : Form
+    {
+        readonly EffectSpec spec;
+        SliderRow fadeIn, fadeOut, glow, glowBright;
+        SliderRow startSize, endSize, startRot, endRot, startX, endX, startY, endY;
+        ComboBox fadeInCurve, fadeOutCurve, glowCurve, sizeCurve;
+        static int D(double v) { return Theme.D(v); }
+
+        // Otomad Helper order: Linear, Fast, Slow, Smooth, Sharp
+        static readonly string[] CurveNames = { "Linear", "Fast", "Slow", "Smooth", "Sharp" };
+
+        SemiPanCropDialog(EffectSpec s)
+        {
+            spec = s;
+            Text = "Semi-Manual Pan/Crop";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.None;
+            try { BackColor = Theme.Card; } catch { try { BackColor = Theme.Bg; } catch { BackColor = SystemColors.Control; } }
+            try { Font = Theme.Base; } catch { }
+            try { ForeColor = Theme.Text; } catch { }
+
+            Pose start = (s.Keys != null && s.Keys.Count > 0) ? s.Keys[0].P : new Pose(100, 0, 0, 0);
+            Pose end = (s.Keys != null && s.Keys.Count > 1) ? s.Keys[s.Keys.Count - 1].P : start;
+
+            int pad = D(12), labelW = D(120), rowH = D(34), gap = D(1);
+            int trackW = D(340), numW = D(70), curveW = D(78);
+            int contentW = pad + labelW + D(6) + trackW + D(6) + numW + D(6) + curveW + pad;
+            int y = D(12);
+
+            fadeIn = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Fade in", Clamp(s.A, 0, 100), 0, 100, true, out fadeInCurve);
+            fadeOut = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Fade out", Clamp(s.B, 0, 100), 0, 100, true, out fadeOutCurve);
+            glow = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Glow", Clamp(s.C, -100, 100), -100, 100, true, out glowCurve);
+            glowBright = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Glow brightness", Clamp(s.D, 0, 200), 0, 200, false, out _unusedCurve);
+            startSize = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start size", Clamp(start.Zoom, 0, 200), 0, 200, true, out sizeCurve);
+            endSize = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End size", Clamp(end.Zoom, 0, 200), 0, 200, false, out _unusedCurve);
+            startRot = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start rotation", Clamp(start.Angle, -360, 360), -360, 360, false, out _unusedCurve);
+            endRot = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End rotation", Clamp(end.Angle, -360, 360), -360, 360, false, out _unusedCurve);
+            startX = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start X shift", Clamp(start.X, -100, 100), -100, 100, false, out _unusedCurve);
+            endX = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End X shift", Clamp(end.X, -100, 100), -100, 100, false, out _unusedCurve);
+            startY = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "Start Y shift", Clamp(start.Y, -100, 100), -100, 100, false, out _unusedCurve);
+            endY = AddRow(ref y, pad, labelW, trackW, numW, rowH, gap, "End Y shift", Clamp(end.Y, -100, 100), -100, 100, false, out _unusedCurve);
+
+            SetCurve(fadeInCurve, s.Axis);
+            SetCurve(fadeOutCurve, s.Pattern);
+            SetCurve(glowCurve, s.Curve);
+            SetCurve(sizeCurve, s.Curve);
+
+            y += D(8);
+            int btnH = D(30), btnY = y;
+            Btn ok = new Btn("OK", BtnKind.Primary);
+            Btn cancel = new Btn("Cancel", BtnKind.Secondary);
+            ok.SetBounds(contentW - D(168), btnY, D(72), btnH);
+            cancel.SetBounds(contentW - D(88), btnY, D(76), btnH);
+            ok.Click += delegate { Commit(); DialogResult = DialogResult.OK; Close(); };
+            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+            ClientSize = new Size(contentW, btnY + btnH + D(14));
+        }
+
+        ComboBox _unusedCurve; // sink for out params without curve
+
+        SliderRow AddRow(ref int y, int pad, int labelW, int trackW, int numW, int rowH, int gap,
+            string label, double value, int min, int max, bool withCurve, out ComboBox curve)
+        {
+            Label l = new Label();
+            l.AutoSize = false;
+            l.Text = label;
+            try { l.Font = Theme.Base; l.ForeColor = Theme.Text; } catch { }
+            l.TextAlign = ContentAlignment.MiddleLeft;
+            l.SetBounds(pad, y, labelW, rowH);
+            Controls.Add(l);
+
+            SliderRow row = new SliderRow(min, max, value);
+            row.SetBounds(pad + labelW + D(6), y + Math.Max(0, (rowH - D(28)) / 2), trackW + D(6) + numW, D(28));
+            Controls.Add(row);
+
+            curve = null;
+            if (withCurve)
+            {
+                ComboBox cb = new ComboBox();
+                cb.DropDownStyle = ComboBoxStyle.DropDownList;
+                try { cb.Font = Theme.Base; } catch { }
+                cb.Items.AddRange(CurveNames);
+                cb.SelectedIndex = 0;
+                cb.SetBounds(row.Right + D(6), y + Math.Max(0, (rowH - D(26)) / 2), D(78), D(26));
+                Controls.Add(cb);
+                curve = cb;
+            }
+            y += rowH + gap;
+            return row;
+        }
+
+        static void SetCurve(ComboBox cb, int index)
+        {
+            if (cb == null) return;
+            try { cb.SelectedIndex = Math.Max(0, Math.Min(CurveNames.Length - 1, index)); } catch { }
+        }
+
+        static int GetCurve(ComboBox cb)
+        {
+            if (cb == null || cb.SelectedIndex < 0) return 0;
+            return cb.SelectedIndex;
+        }
+
+        static double Clamp(double v, double lo, double hi)
+        {
+            if (double.IsNaN(v) || double.IsInfinity(v)) return lo;
+            if (v < lo) return lo;
+            if (v > hi) return hi;
+            return v;
+        }
+
+        void Commit()
+        {
+            spec.A = fadeIn.Value;
+            spec.B = fadeOut.Value;
+            spec.C = glow.Value;
+            spec.D = glowBright.Value;
+            spec.Curve = GetCurve(sizeCurve);
+            spec.Axis = GetCurve(fadeInCurve);
+            spec.Pattern = GetCurve(fadeOutCurve);
+            // glow curve shares Curve field with size in storage; prefer size for motion, glow uses Curve too (OH often same family)
+            Pose p0 = new Pose(startSize.Value, startX.Value, startY.Value, startRot.Value);
+            Pose p1 = new Pose(endSize.Value, endX.Value, endY.Value, endRot.Value);
+            if (spec.Keys == null) spec.Keys = new List<PoseKey>();
+            spec.Keys.Clear();
+            spec.Keys.Add(new PoseKey(0, p0));
+            spec.Keys.Add(new PoseKey(1, p1));
+        }
+
+        public static bool Edit(IWin32Window owner, EffectSpec spec)
+        {
+            try
+            {
+                using (SemiPanCropDialog d = new SemiPanCropDialog(spec))
+                {
+                    return d.ShowDialog(owner) == DialogResult.OK;
+                }
+            }
+            catch (Exception ex)
+            {
+                string msg = ex.GetType().Name + ": " + ex.Message;
+                if (ex.InnerException != null) msg += "\n\nInner: " + ex.InnerException.Message;
+                msg += "\n\n" + ex.StackTrace;
+                try { MessageBox.Show(owner, msg, "Semi-Manual Pan/Crop", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                catch { MessageBox.Show(msg, "Semi-Manual Pan/Crop"); }
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Custom-painted slider + numeric box (no WinForms TrackBar — avoids the white themed background).
+    /// </summary>
+    internal sealed class SliderRow : Panel
+    {
+        readonly int min, max;
+        readonly NumericUpDown numeric;
+        int current;
+        bool dragging;
+        public event EventHandler ValueChanged;
+
+        public SliderRow(int min, int max, double value)
+        {
+            if (min > max) { int t = min; min = max; max = t; }
+            this.min = min;
+            this.max = max;
+            current = (int)Math.Round(value);
+            if (current < min) current = min;
+            if (current > max) current = max;
+            Height = Theme.D(28);
+            try { BackColor = Color.Transparent; } catch { }
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+
+            numeric = new NumericUpDown();
+            numeric.Minimum = min;
+            numeric.Maximum = max;
+            numeric.DecimalPlaces = 0;
+            numeric.Increment = 1;
+            numeric.Value = current;
+            try { numeric.Font = Theme.Base; } catch { }
+            numeric.ValueChanged += delegate
+            {
+                int v = (int)Math.Round(numeric.Value);
+                if (v < min) v = min;
+                if (v > max) v = max;
+                if (v != current)
+                {
+                    current = v;
+                    Invalidate();
+                    if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+                }
+            };
+            Controls.Add(numeric);
+        }
+
+        public double Value
+        {
+            get { return current; }
+            set
+            {
+                int v = (int)Math.Round(value);
+                if (v < min) v = min;
+                if (v > max) v = max;
+                if (v == current) return;
+                current = v;
+                try { numeric.Value = v; } catch { }
+                Invalidate();
+            }
+        }
+
+        int TrackRight
+        {
+            get { return Math.Max(Theme.D(40), Width - Theme.D(76)); }
+        }
+
+        int ThumbRadius
+        {
+            get { return Math.Max(Theme.D(6), Theme.D(7)); }
+        }
+
+        Rectangle TrackRect
+        {
+            get
+            {
+                // Inset left/right by thumb radius so the thumb is never clipped at 0% / 100%
+                int r = ThumbRadius;
+                int h = Theme.D(6);
+                int y = (Height - h) / 2;
+                int left = r;
+                int right = TrackRight - r;
+                int w = Math.Max(Theme.D(16), right - left);
+                return new Rectangle(left, y, w, h);
+            }
+        }
+
+        int ThumbX
+        {
+            get
+            {
+                Rectangle tr = TrackRect;
+                if (max == min) return tr.Left;
+                double t = (current - min) / (double)(max - min);
+                return tr.Left + (int)Math.Round(t * tr.Width);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            // Always read live Theme colours so Light / Dark / Sunset / Sunrise apply
+            Color trackBg = Theme.InputBorder;
+            Color trackFill = Theme.Accent;
+            Color thumb = Theme.Accent;
+            Color thumbBorder = Theme.AccentHover;
+            try
+            {
+                Rectangle tr = TrackRect;
+                int r = Math.Max(Theme.D(6), tr.Height);
+                // Rounded track
+                using (GraphicsPath path = RoundRect(tr, tr.Height / 2f))
+                using (SolidBrush b = new SolidBrush(trackBg))
+                    g.FillPath(b, path);
+                int tx = ThumbX;
+                int fillW = Math.Max(0, tx - tr.Left);
+                if (fillW > 0)
+                {
+                    Rectangle filled = new Rectangle(tr.Left, tr.Top, fillW, tr.Height);
+                    using (GraphicsPath path = RoundRect(filled, tr.Height / 2f))
+                    using (SolidBrush b = new SolidBrush(trackFill))
+                        g.FillPath(b, path);
+                }
+                // Thumb fully inside control (TrackRect already inset by radius)
+                Rectangle thumbR = new Rectangle(tx - r, tr.Top + tr.Height / 2 - r, r * 2, r * 2);
+                using (SolidBrush b = new SolidBrush(thumb))
+                    g.FillEllipse(b, thumbR);
+                using (Pen p = new Pen(thumbBorder, Math.Max(1f, Theme.D(1))))
+                    g.DrawEllipse(p, thumbR);
+            }
+            catch { }
+        }
+
+        static GraphicsPath RoundRect(Rectangle rc, float radius)
+        {
+            float r = Math.Max(1f, Math.Min(radius, Math.Min(rc.Width, rc.Height) / 2f));
+            GraphicsPath path = new GraphicsPath();
+            if (rc.Width <= 0 || rc.Height <= 0) { path.AddRectangle(rc); return path; }
+            path.AddArc(rc.Left, rc.Top, r * 2, r * 2, 180, 90);
+            path.AddArc(rc.Right - r * 2, rc.Top, r * 2, r * 2, 270, 90);
+            path.AddArc(rc.Right - r * 2, rc.Bottom - r * 2, r * 2, r * 2, 0, 90);
+            path.AddArc(rc.Left, rc.Bottom - r * 2, r * 2, r * 2, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                dragging = true;
+                Capture = true;
+                SetFromMouse(e.X);
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (dragging) SetFromMouse(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (dragging)
+            {
+                dragging = false;
+                Capture = false;
+            }
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            int mid = (min <= 0 && max >= 0) ? 0 : (min + max) / 2;
+            Value = mid;
+            if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+        }
+
+        void SetFromMouse(int x)
+        {
+            Rectangle tr = TrackRect;
+            double t = tr.Width <= 0 ? 0 : (x - tr.Left) / (double)tr.Width;
+            if (t < 0) t = 0;
+            if (t > 1) t = 1;
+            int v = min + (int)Math.Round(t * (max - min));
+            if (v < min) v = min;
+            if (v > max) v = max;
+            if (v != current)
+            {
+                current = v;
+                try { numeric.Value = v; } catch { }
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            try
+            {
+                int numW = Theme.D(70);
+                int numH = Theme.D(24);
+                numeric.SetBounds(Math.Max(0, Width - numW), Math.Max(0, (Height - numH) / 2), numW, numH);
+            }
+            catch { }
+        }
+    }
+
     /// <summary>The Pan/Crop effect's editor: keyframe strip + pose editor.</summary>
     internal sealed class MotionDialog : Form
     {
@@ -6501,6 +7502,31 @@ namespace FlpToVideo
                         CurveChoice();
                     }
                     break;
+                case Fx.SemiPanCrop:
+                    {
+                        Btn edit = new Btn("Motion params…", BtnKind.Secondary);
+                        edit.SetBounds(cursor, (Height - D(28)) / 2, D(130), D(28));
+                        Controls.Add(edit);
+                        cursor += D(138);
+                        Label summary = MakeLabel(SemiSummary(), Theme.Base, Theme.Dim, D(220));
+                        cursor += D(224);
+                        edit.Click += delegate
+                        {
+                            try
+                            {
+                                if (SemiPanCropDialog.Edit(FindForm(), Spec))
+                                    summary.Text = SemiSummary();
+                            }
+                            catch (Exception ex)
+                            {
+                                MessageBox.Show(FindForm(),
+                                    ex.GetType().Name + ": " + ex.Message + "\n\n" + ex.StackTrace,
+                                    "Semi-Manual Pan/Crop", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            }
+                        };
+                        CurveChoice();
+                    }
+                    break;
             }
 
             remove = new IconBtn();
@@ -6511,6 +7537,15 @@ namespace FlpToVideo
         }
 
         string KeyCount() { return Spec.Keys.Count + (Spec.Keys.Count == 1 ? " keyframe" : " keyframes"); }
+        string SemiSummary()
+        {
+            Pose a = Spec.Keys.Count > 0 ? Spec.Keys[0].P : new Pose(100, 0, 0, 0);
+            Pose b = Spec.Keys.Count > 1 ? Spec.Keys[Spec.Keys.Count - 1].P : a;
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{0:0}→{1:0}%  rot {2:0}→{3:0}  X {4:0}→{5:0}",
+                a.Zoom, b.Zoom, a.Angle, b.Angle, a.X, b.X);
+        }
+
 
         Label MakeLabel(string text, Font font, Color color, int width)
         {
